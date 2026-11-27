@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 import tkinter as tk
+from tkinter import font as tkfont
+import win32gui
 
 from reply_images import shutdown as shutdown_images
 from reply_markdown import PALETTE, render_markdown, setup_tags
@@ -35,6 +37,48 @@ WAITER_EXE = BASE_DIR / "PetWaiter.exe"
 TRANSPARENT_KEY = "#010101"
 TOOLBAR_HIDE_GRACE_SECONDS = 0.5
 DOTS_SLIDE_SECONDS = 0.18
+
+
+class ReplyCaption(tk.Label):
+    def __init__(self, parent, lines, **options):
+        super().__init__(parent, width=1, padx=0, pady=0, **options)
+        self.lines = lines
+        self.full_text = ""
+        self.face = tkfont.Font(root=self, font=self.cget("font"))
+        self.bind("<Configure>", lambda event: self._fit(event.width))
+
+    def set_text(self, text):
+        self.full_text = " ".join(text.split())
+        self._fit(self.winfo_width())
+
+    def _fit(self, width):
+        if width <= 1:
+            return
+        rest = self.full_text
+        rows = []
+        for row in range(self.lines):
+            if self.face.measure(rest) <= width:
+                rows.append(rest)
+                break
+            last = row == self.lines - 1
+            suffix = "…" if last else ""
+            lo, hi = 0, len(rest)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self.face.measure(rest[:mid] + suffix) <= width:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            cut = lo
+            if not last and not rest[cut:cut + 1].isspace():
+                cut = rest.rfind(" ", 0, lo + 1)
+                if cut <= 0:
+                    cut = lo
+            rows.append(rest[:cut].rstrip() + suffix)
+            rest = rest[cut:].lstrip()
+        display = "\n".join(rows)
+        if display != self.cget("text"):
+            self.configure(text=display)
 
 
 def rounded(canvas, x, y, right, bottom, radius, **options):
@@ -462,7 +506,12 @@ class PetBubbleApp:
         self._dragged = False
         self.controls_hovered = False
         self.controls_left_at = None
+        self.next_toolbar_probe = 0.0
+        self.native_panel_visible = False
         self.thumb_pointer_state = None
+        self.tooltip_target = None
+        self.tooltip_window = None
+        self.tooltip_since = 0.0
         self.dots_slide_progress = 0.0
         self.dots_slide_updated_at = time.monotonic()
 
@@ -476,6 +525,8 @@ class PetBubbleApp:
         self.kernel32.WaitForSingleObject.restype = wintypes.DWORD
         self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         self.kernel32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+        self.user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        self.user32.WindowFromPoint.restype = wintypes.HWND
         self.user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         self.user32.GetAncestor.restype = wintypes.HWND
         self.user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
@@ -604,8 +655,15 @@ class PetBubbleApp:
         compose.pack(side="right")
         compose.bind("<Button-3>", self._reply_to_latest_local)
         tk.Frame(header, width=1, height=20, bg="#454548").pack(side="right", padx=4)
-        ActionIcon(header, "right", lambda: self.step_history(1)).pack(side="right")
-        ActionIcon(header, "left", lambda: self.step_history(-1)).pack(side="right")
+        next_answer = ActionIcon(header, "right", lambda: self.step_history(1))
+        next_answer.pack(side="right")
+        previous_answer = ActionIcon(header, "left", lambda: self.step_history(-1))
+        previous_answer.pack(side="right")
+        self.action_hints = {
+            next_answer: "Последующий ответ", previous_answer: "Предыдущий ответ",
+            compose: "Написать ассистенту", self.tts_btn: "Озвучить ответ",
+            self.copy_btn: "Копировать",
+        }
         def history_key(event):
             if self.reply_target is not None:
                 return
@@ -668,11 +726,11 @@ class PetBubbleApp:
         self.reply_action.create_line(33,17,33,24,30,27,16,27,fill="white",width=2,smooth=False)
         self.reply_action.create_line(20,22,15,27,20,32,fill="white",width=2)
         self.reply_action.pack(side="right", padx=(6,10))
-        self.reply_title = tk.Label(reply_header, anchor="w", font=("Segoe UI", 11, "bold"),
+        self.reply_title = ReplyCaption(reply_header, 1, anchor="w", font=("Segoe UI", 11, "bold"),
                                     fg="#ffffff", bg=PALETTE["bg"])
         self.reply_title.pack(fill="x")
-        self.reply_status = tk.Label(reply_header, bg=PALETTE["bg"], fg="#ababab",
-                                     anchor="w", justify="left", wraplength=340)
+        self.reply_status = ReplyCaption(reply_header, 2, bg=PALETTE["bg"], fg="#ababab",
+                                        anchor="w", justify="left")
         self.reply_status.pack(fill="x")
         self.reply_row = tk.Canvas(self.reply_bar, height=42, bd=0, highlightthickness=0,
                                    bg=PALETTE["bg"])
@@ -688,7 +746,7 @@ class PetBubbleApp:
         self.reply_value = tk.StringVar()
         self.reply_input.configure(textvariable=self.reply_value)
         def update_hint(*_):
-            if self.reply_value.get() or isinstance(self.reply_target, CloudChat):
+            if self.reply_value.get():
                 self.reply_hint.place_forget()
             else:
                 self.reply_hint.place(x=3, rely=0.5, anchor="w")
@@ -978,7 +1036,7 @@ class PetBubbleApp:
         def unavailable():
             self._native_reply_unavailable(chat)
             if active_writer and self.reply_target == chat:
-                self.reply_status.configure(text="Чат открыт в Codex. Черновик сохранён здесь.")
+                self.reply_status.set_text("Чат открыт в Codex. Черновик сохранён здесь.")
 
         # Move our topmost card out of the pet's hit area during native hover.
         self.bubble_open = False
@@ -1010,7 +1068,7 @@ class PetBubbleApp:
                 self._native_reply_unavailable(chat)
                 if self.reply_value.get() == message:
                     self.reply_value.set("")
-                self.reply_status.configure(text="Передано полю Codex. Ожидаю ответ…")
+                self.reply_status.set_text("Передано полю Codex. Ожидаю ответ…")
         self.native_check = self.root.after(100, check)
 
     def _cancel_native_reply(self):
@@ -1029,8 +1087,7 @@ class PetBubbleApp:
         self._show_reply_fallback(chat)
         self.root.deiconify()
         self.root.focus_force()
-        if not isinstance(chat, CloudChat):
-            self.reply_input.focus_set()
+        self.reply_input.focus_set()
         self.next_stack_check = 0.0
 
     def _show_reply_fallback(self, chat):
@@ -1039,25 +1096,18 @@ class PetBubbleApp:
         self.reply_body.pack_forget()
         self.surface.set_thumb(None)
         self.reply_bar.pack(fill="both", expand=True)
-        self.reply_title.configure(text=self.compose_title or "Продолжить чат")
+        self.reply_title.set_text(self.compose_title or "Продолжить чат")
         cloud = isinstance(chat, CloudChat)
         self.surface.card_inset = 9
         self.surface.schedule()
         self.reply_close.place(x=8, y=6)
         self.root.tk.call("raise", self.reply_close)
         if cloud:
-            self.reply_input.place_forget()
-            self.reply_hint.place_forget()
-            self.reply_row.pack_forget()
-            self.reply_status.configure(text="Открыть этот чат в ChatGPT")
+            self.reply_status.set_text("↵ Открыть чат и скопировать текст для вставки")
         else:
-            self.reply_row.pack(fill="x", padx=(8, 19))
-            self.reply_input.place(x=16, rely=0.5, anchor="w", relwidth=1, width=-32)
             preview = " ".join(self.tracker.answers[-1].split()) if self.tracker.answers else ""
-            summary = preview[:70].rstrip() + ("…" if len(preview) > 70 else "")
-            self.reply_status.configure(text="Ожидаю ответ Codex…" if self.reply_job else summary or "Команда выполнена")
-            self.reply_value.set(self.reply_drafts.pop(chat, ""))
-            self.reply_hint.lift()
+            self.reply_status.set_text("Ожидаю ответ Codex…" if self.reply_job else preview or "Команда выполнена")
+        self.reply_value.set(self.reply_drafts.pop(chat, ""))
         self.root.update_idletasks()
         self._position_windows()
 
@@ -1072,6 +1122,14 @@ class PetBubbleApp:
                 x = max(left, min(self.root.winfo_x(), right-w))
                 y = max(top, min(self.root.winfo_y(), bottom-h))
                 open_cloud_window(chat.thread, x, y, w, h)
+                draft = self.reply_input.get()
+                if draft.strip():
+                    try:
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(draft)
+                    except tk.TclError:
+                        self.reply_status.set_text("Чат открыт. Скопируй текст из поля вручную.")
+                        return "break"
                 self._close_reply()
                 self.toggle_bubble()
                 return "break"
@@ -1080,11 +1138,11 @@ class PetBubbleApp:
                 return "break"
             self.reply_job, errors = queue_local(chat, message, self.pid)
         except (ValueError, KeyError, TypeError, OSError) as exc:
-            self.reply_status.configure(text=f"Не удалось открыть чат или отправить сообщение. {exc}")
+            self.reply_status.set_text(f"Не удалось открыть чат или отправить сообщение. {exc}")
             return "break"
         previous_answers = tuple(self.tracker.answers)
         self.reply_input.delete(0, "end")
-        self.reply_status.configure(text="Ожидаю ответ Codex…")
+        self.reply_status.set_text("Ожидаю ответ Codex…")
         def finished():
             status = self.reply_job.poll()
             if status is None:
@@ -1107,11 +1165,11 @@ class PetBubbleApp:
                 self.pending_dot_wave = chat, previous_answers, time.monotonic()
             if isinstance(self.reply_target, Path):
                 failed = status and self.reply_target == chat
-                self.reply_status.configure(text=(detail or "Не удалось отправить. Черновик сохранён.")
+                self.reply_status.set_text((detail or "Не удалось отправить. Черновик сохранён.")
                                             if failed else "Команда выполнена")
                 if not status and self.reply_target == chat:
                     if self.reply_input.get():
-                        self.reply_status.configure(text="Сообщение в очереди выбранного чата")
+                        self.reply_status.set_text("Сообщение в очереди выбранного чата")
                     else:
                         self._close_reply()
         self.root.after(500, finished)
@@ -1245,6 +1303,59 @@ class PetBubbleApp:
         pet_bottom = pet_top + 135
         return (pet_left, pet_top, pet_right, pet_bottom)
 
+    def _panel_at_feet(self, center, feet, dpi, work_left, work_right):
+        # Look for a bounded hit region. A full-width transparent host also
+        # answers WindowFromPoint, so a positive hit alone is ambiguous.
+        def hits(x, y):
+            hwnd = self.user32.WindowFromPoint(wintypes.POINT(x, y))
+            return bool(hwnd and self.user32.GetAncestor(hwnd, 2) == self.pet_hwnd)
+
+        for side in (-1, 1):
+            inner = center + side * round(42*dpi/96)
+            if not work_left <= inner < work_right:
+                continue
+            for offset in (22, 38):
+                y = feet + round(offset*dpi/96)
+                if hits(inner, y):
+                    for width in (110, 280):
+                        outer = center + side * round(width*dpi/96)
+                        if work_left <= outer < work_right and not hits(outer, y):
+                            return True
+        return False
+
+    def _update_tooltip(self, text, point, work_area, now):
+        if text != self.tooltip_target:
+            self.tooltip_target = text
+            self.tooltip_since = now
+            if self.tooltip_window is not None:
+                self.tooltip_window.destroy()
+                self.tooltip_window = None
+        if not text or now - self.tooltip_since < 0.65 or self.tooltip_window is not None:
+            return
+
+        window = self.tooltip_window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.overrideredirect(True)
+        window.attributes("-topmost", True, "-transparentcolor", TRANSPARENT_KEY)
+        canvas = tk.Canvas(window, bg=TRANSPARENT_KEY, highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        label = canvas.create_text(0, 0, text=text, anchor="nw", fill="#f5f5f5", font=("Segoe UI", 11))
+        left, top, right, bottom = canvas.bbox(label)
+        width, height = right-left+36, bottom-top+18
+        canvas.move(label, 18-left, 9-top)
+        center_y = height / 2
+        for inset, color in ((0, "#414141"), (1, "#2b2b2b")):
+            background = canvas.create_line(center_y, center_y, width-center_y, center_y,
+                                            width=height-2*inset, capstyle="round", fill=color)
+            canvas.tag_lower(background, label)
+        wl, wt, wr, wb = work_area
+        x = max(wl, min(point.x+12, wr-width))
+        y = point.y+22 if point.y+22+height <= wb else max(wt, point.y-height-8)
+        window.geometry(f"{width}x{height}+{x}+{y}")
+        hwnd = self.user32.GetAncestor(window.winfo_id(), 2)
+        win32gui.SetWindowLong(hwnd, -20, win32gui.GetWindowLong(hwnd, -20) | 0x08000020)
+        window.deiconify()
+
     def _position_windows(self, rect: wintypes.RECT | None = None) -> None:
         if rect is None:
             ok, rect = self._pet_is_alive_and_visible()
@@ -1277,6 +1388,9 @@ class PetBubbleApp:
             lowered_x = right if right+self.pill_w <= wr-4 else center-clearance-self.pill_w
             lowered_x = max(wl+4, min(lowered_x, wr-self.pill_w-4))
         now = time.monotonic()
+        if now >= self.next_toolbar_probe:
+            self.next_toolbar_probe = now + 0.16
+            self.native_panel_visible = self._panel_at_feet((pl + pr) // 2, pb, dpi, wl, wr)
         step = (now - self.dots_slide_updated_at) / DOTS_SLIDE_SECONDS
         self.dots_slide_updated_at = now
         if self.controls_hovered:
@@ -1291,13 +1405,14 @@ class PetBubbleApp:
             # Keep the button still while the pointer crosses the toolbar or rests on it.
             in_path = (min(pl, dots_x, lowered_x)-4 <= point.x < max(pr, dots_x+self.pill_w, lowered_x+self.pill_w)+4
                        and min(pb, dots_y, lowered_y)-4 <= point.y < max(pb, lowered_y+self.pill_h, dots_y+self.pill_h)+4)
-            if on_pet or (self.controls_hovered and in_path):
+            if on_pet or self.native_panel_visible or (self.controls_hovered and in_path):
                 self.controls_hovered = True
                 self.controls_left_at = None
-            elif self.controls_hovered:
-                if self.controls_left_at is None:
+            else:
+                if self.controls_hovered and self.controls_left_at is None:
                     self.controls_left_at = now
-                elif now - self.controls_left_at >= TOOLBAR_HIDE_GRACE_SECONDS:
+                if (self.controls_left_at is not None and
+                        now - self.controls_left_at >= TOOLBAR_HIDE_GRACE_SECONDS):
                     self.controls_hovered = False
                     self.controls_left_at = None
         # Ease between offsets relative to the current pet position.
@@ -1312,6 +1427,7 @@ class PetBubbleApp:
             self.dots_canvas.itemconfigure("dots", fill="#e2e2e2" if displaced else "#bcbcbc")
         self.dots_shadow.show((x, y) if displaced else None)
 
+        hint = None
         if self.bubble_open:
             bx = max(wl + 6, min(cx - self.width // 2, wr - self.width - 6))
             by = head_y - self.height - 8
@@ -1334,6 +1450,9 @@ class PetBubbleApp:
                         x = point.x - icon.winfo_rootx()
                         y = point.y - icon.winfo_rooty()
                         hovered = 0 <= x < icon.winfo_width() and 0 <= y < icon.winfo_height()
+                        if hovered:
+                            hint = ("Прервать" if icon is self.tts_btn and self.speaker.speaking
+                                    else self.action_hints.get(icon))
                         over_action |= hovered
                         if hovered != icon.hovered:
                             icon.set_hover(hovered)
@@ -1343,6 +1462,12 @@ class PetBubbleApp:
                 if self.thumb_pointer_state != pointer_state:
                     self.thumb_pointer_state = pointer_state
                     self.draw_scroll_thumb()
+
+        if has_pointer and self.dots.winfo_ismapped() and (
+                0 <= point.x - self.dots.winfo_rootx() < self.pill_w
+                and 0 <= point.y - self.dots.winfo_rooty() < self.pill_h):
+            hint = "Свернуть" if self.bubble_open else "Последние ответы"
+        self._update_tooltip(hint if has_pointer and not self.mouse_down else None, point, (wl, wt, wr, wb), now)
 
     def _keep_answer_above_pet(self):
         now = time.monotonic()
