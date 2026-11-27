@@ -1,0 +1,270 @@
+"""Modular TTS engine: ChatGPT (OpenAI) voices, future custom voices, and WinRT/SAPI fallback."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import urllib.request
+import ctypes
+
+OPENAI_VOICES = ("alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer")
+
+
+def strip_markdown_for_speech(text: str) -> str:
+    text = re.sub(r"```[\s\(\S\)]*?```", " Блок кода пропущен. ", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"[#*_~>•]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class Speaker:
+    def __init__(self, base_dir: Path, settings: dict):
+        self.base_dir = base_dir
+        self.voices_dir = base_dir / "voices"
+        self.voices_dir.mkdir(exist_ok=True)
+        self.settings = settings
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self.speaking = False
+
+    def available_custom_voices(self) -> list[str]:
+        """Ищет подгруженные пользователем голоса (.onnx / .pt / .wav) в папке voices/."""
+        found = []
+        for ext in ("*.onnx", "*.pth", "*.wav"):
+            found.extend(p.stem for p in self.voices_dir.glob(ext))
+        return sorted(set(found))
+
+    def stop(self) -> None:
+        with self._lock:
+            self._cancel.set()
+            if self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+            self._proc = None
+            ctypes.windll.winmm.mciSendStringW(f"close tts_{id(self._cancel)}", None, 0, None)
+            self.speaking = False
+
+    def speak_async(self, raw_text: str, on_done=None, on_error=None) -> None:
+        self.stop()
+        clean = strip_markdown_for_speech(raw_text)
+        if not clean:
+            if on_done:
+                on_done()
+            return
+
+        cancel = self._cancel = threading.Event()
+        self.speaking = True
+
+        def worker():
+            try:
+                if self.settings.get("speech_mode", "pet") == "pet":
+                    self._speak_pet(clean, cancel)
+                    return
+                provider = self.settings.get("tts_provider", "auto")
+                voice = self.settings.get("tts_voice", "onyx")
+                api_key = self.settings.get("openai_api_key") or os.environ.get("OPENAI_API_KEY")
+
+                if provider == "custom" or (provider == "auto" and voice in self.available_custom_voices()):
+                    if self._speak_custom(clean, voice, cancel):
+                        return
+                if provider in ("openai", "auto") and api_key:
+                    if self._speak_openai(clean, voice if voice in OPENAI_VOICES else "onyx", api_key, cancel):
+                        return
+                self._speak_windows_fallback(clean, cancel)
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                if on_error and not cancel.is_set():
+                    on_error(str(exc))
+            finally:
+                if self._cancel is cancel and not cancel.is_set():
+                    self.speaking = False
+                    if on_done:
+                        on_done()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _speak_pet(self, text, cancel):
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        tokens = json.loads((home / "auth.json").read_text("utf8")).get("tokens") or {}
+        if not tokens.get("access_token"):
+            raise ValueError("Для голоса питомца требуется вход в ChatGPT.")
+        headers = {"Authorization": "Bearer " + tokens["access_token"],
+                   "Content-Type": "application/json", "Accept": "audio/*"}
+        if tokens.get("account_id"):
+            headers["ChatGPT-Account-Id"] = tokens["account_id"]
+        # Match desktop read-aloud: the signed-in service resolves its current voice.
+        def fetch(chunk, index, folder):
+            if cancel.is_set():
+                return None
+            conn = http.client.HTTPSConnection("chatgpt.com", timeout=25)
+            try:
+                conn.request("POST", "/backend-api/read-aloud/synthesize",
+                             json.dumps({"text": chunk}).encode(), headers)
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise ValueError(f"Сервис чтения ChatGPT вернул HTTP {response.status}.")
+                kind = response.getheader("Content-Type", "").split(";")[0]
+                ext = {"audio/aac": ".aac", "audio/mp4": ".m4a", "audio/wav": ".wav",
+                       "audio/mpeg": ".mp3", "application/octet-stream": ".mp3"}.get(kind)
+                if not ext:
+                    raise ValueError("Неизвестный формат ответа сервиса чтения.")
+                path = Path(folder) / (str(index) + ext)
+                with path.open("wb") as out:
+                    while not cancel.is_set() and (data := response.read(65536)):
+                        out.write(data)
+            finally:
+                conn.close()
+            return path
+
+        # Start the decoder and synthesis together. Keep at most one chunk ahead.
+        script = """
+Add-Type -AssemblyName PresentationCore
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$p = New-Object Windows.Media.MediaPlayer
+$p.add_MediaEnded({$frame.Continue = $false})
+$p.add_MediaFailed({$script:failed = $true; $frame.Continue = $false})
+while ($path = [Console]::ReadLine()) {
+    $frame = New-Object Windows.Threading.DispatcherFrame
+    $p.Open([uri]$path)
+    $p.Play()
+    [Windows.Threading.Dispatcher]::PushFrame($frame)
+    $p.Close()
+    if ($script:failed) {exit 1}
+    [Console]::WriteLine('done')
+}
+"""
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=1) as pool:
+            chunks = enumerate(self._pet_chunks(text))
+            def ahead():
+                entry = next(chunks, None)
+                if entry is not None and not cancel.is_set():
+                    index, chunk = entry
+                    return pool.submit(fetch, chunk, index, folder)
+                return None
+            pending = ahead()
+            with self._lock:
+                if cancel.is_set():
+                    return
+                proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-STA",
+                                         "-EncodedCommand", base64.b64encode(script.encode("utf-16le")).decode()],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, encoding="utf8",
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                self._proc = proc
+            try:
+                while pending and not cancel.is_set():
+                    path = pending.result()
+                    if cancel.is_set() or path is None:
+                        break
+                    proc.stdin.write(str(path) + "\n")
+                    proc.stdin.flush()
+                    pending = ahead()
+                    if proc.stdout.readline().strip() != "done" and not cancel.is_set():
+                        raise OSError("Windows не удалось воспроизвести аудио ChatGPT.")
+                    path.unlink(missing_ok=True)
+            finally:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+
+    @staticmethod
+    def _pet_chunks(text):
+        limit = 180
+        while text:
+            if len(text) <= limit:
+                yield text
+                return
+            prefix = text[:limit]
+            breaks = list(re.finditer(r"[.!?…](?=\s)", prefix))
+            cut = breaks[-1].end() if breaks else prefix.rfind(" ")
+            if cut <= 0:
+                cut = limit
+            yield text[:cut]
+            text = text[cut:].lstrip()
+            limit = 1100
+
+    def _play_media_blocking(self, media_path: Path, cancel) -> None:
+        mci = ctypes.windll.winmm.mciSendStringW
+        alias = f"tts_{id(cancel)}"
+        with self._lock:
+            if cancel.is_set():
+                return
+            if mci(f'open "{media_path}" alias {alias}', None, 0, None):
+                raise OSError("Windows не удалось воспроизвести полученную аудиозапись.")
+        try:
+            mci(f"play {alias} wait", None, 0, None)
+        finally:
+            mci(f"close {alias}", None, 0, None)
+
+    def _speak_openai(self, text: str, voice: str, api_key: str, cancel) -> bool:
+        payload = json.dumps({
+            "model": self.settings.get("openai_tts_model", "gpt-4o-mini-tts"),
+            "voice": voice,
+            "input": text[:4096],
+            "response_format": "mp3",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/audio/speech",
+            data=payload,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                tmp_path = Path(folder) / "speech.mp3"
+                with urllib.request.urlopen(req, timeout=20) as resp, tmp_path.open("wb") as audio:
+                    while not cancel.is_set() and (chunk := resp.read(64 * 1024)):
+                        audio.write(chunk)
+                if not cancel.is_set():
+                    self._play_media_blocking(tmp_path, cancel)
+            return True
+        except OSError:
+            return False
+
+    def _run_voice_process(self, cmd, text, cancel):
+        with self._lock:
+            if cancel.is_set():
+                return False
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+            self._proc = proc
+        try:
+            proc.communicate(text.encode("utf-8"))
+            return proc.returncode == 0
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+
+    def _speak_custom(self, text: str, voice_name: str, cancel) -> bool:
+        model = self.voices_dir / f"{voice_name}.onnx"
+        piper = self.voices_dir / "piper" / "piper.exe"
+        with tempfile.TemporaryDirectory() as folder:
+            wav = Path(folder) / "speech.wav"
+            if piper.is_file() and model.is_file():
+                cmd = [str(piper), "-m", str(model), "-f", str(wav)]
+            elif self.settings.get("custom_tts_cmd"):
+                cmd = [part.format(voice=voice_name, out=str(wav)) for part in self.settings["custom_tts_cmd"]]
+            else:
+                return False
+            if self._run_voice_process(cmd, text, cancel) and wav.is_file():
+                self._play_media_blocking(wav, cancel)
+                return True
+        return False
+
+    def _speak_windows_fallback(self, text: str, cancel) -> None:
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$s.Speak([Console]::In.ReadToEnd())"
+        )
+        self._run_voice_process(["powershell", "-NoProfile", "-NonInteractive",
+                                 "-Command", ps_script], text, cancel)
