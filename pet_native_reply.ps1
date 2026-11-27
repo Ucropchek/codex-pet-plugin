@@ -20,10 +20,22 @@ function Nodes($type) {
     $condition = New-Object Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $type)
     $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
 }
-function MatchReply {
-    @(Nodes ([Windows.Automation.ControlType]::Button)) | Where-Object {
+function MatchReply($buttons) {
+    $buttons | Where-Object {
         $_.Current.Name -ceq "Ответить на «$title»" -or $_.Current.Name -ceq "Reply to $title"
     }
+}
+function HoverCard($buttons) {
+    $cards = @($buttons | Where-Object {
+        !$_.Current.IsOffscreen -and $_.Current.Name.StartsWith("$title.", [StringComparison]::Ordinal) -and
+        $_.Current.Name -match '(Открыть уведомление|Open notification)$'
+    })
+    if ($cards.Count -ne 1) { return $false }
+    $r = $cards[0].Current.BoundingRectangle
+    if ($r.IsEmpty) { return $false }
+    $script:hover = New-Object Drawing.Point([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+    [Windows.Forms.Cursor]::Position = $script:hover
+    return $true
 }
 function FocusReplyEditor {
     $editor = @(Nodes ([Windows.Automation.ControlType]::Edit) | Where-Object {
@@ -44,9 +56,12 @@ function FocusReplyEditor {
     return $true
 }
 function WaitReply {
+    $overCard = $false
     for ($i=0; $i -lt 8; $i++) {
-        $found = @(MatchReply)
+        $buttons = @(Nodes ([Windows.Automation.ControlType]::Button))
+        $found = @(MatchReply $buttons)
         if ($found.Count) { return $found }
+        if (!$overCard) { $overCard = HoverCard $buttons }
         Start-Sleep -Milliseconds 120
     }
 }
@@ -58,7 +73,9 @@ $cursor = [Windows.Forms.Cursor]::Position
 $hover = $null
 try {
     if (FocusReplyEditor) { exit 0 }
-    $reply = @(MatchReply)
+    $buttons = @(Nodes ([Windows.Automation.ControlType]::Button))
+    $reply = @(MatchReply $buttons)
+    if (!$reply.Count -and (HoverCard $buttons)) { $reply = @(WaitReply) }
     if (!$reply.Count) {
         $pet = @(Nodes ([Windows.Automation.ControlType]::Image) | Where-Object {
             $_.Current.ClassName -like '*avatar-button*'
@@ -74,16 +91,16 @@ try {
         if ($r.IsEmpty) { exit 1 }
         $hover = New-Object Drawing.Point([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
         [Windows.Forms.Cursor]::Position = $hover
-        Start-Sleep -Milliseconds 450
-        $show = @(Nodes ([Windows.Automation.ControlType]::Button) | Where-Object {
-            $_.Current.Name -match '^(Показать активность|Show activity),'
-        })
+        for ($i=0; $i -le 6; $i++) {
+            $buttons = @(Nodes ([Windows.Automation.ControlType]::Button))
+            $show = @($buttons | Where-Object { $_.Current.Name -match '^(Показать активность|Show activity),' })
+            $hide = @($buttons | Where-Object { $_.Current.Name -in @('Скрыть активность','Hide activity') })
+            if ($show.Count -or $hide.Count -or $i -eq 6) { break }
+            Start-Sleep -Milliseconds 75
+        }
         # When activity is already visible, refresh its badge to obtain the
         # count before invoking a card: a lone card opens the main application.
         if (!$show.Count) {
-            $hide = @(Nodes ([Windows.Automation.ControlType]::Button) | Where-Object {
-                $_.Current.Name -in @('Скрыть активность','Hide activity')
-            })
             if ($hide.Count -eq 1) {
                 InvokeButton $hide[0]
                 $show = @(Nodes ([Windows.Automation.ControlType]::Button) | Where-Object {
@@ -104,20 +121,8 @@ try {
             if (!$expand.Count -and $itemCount -gt 1) {
                 $expand = @($buttons | Where-Object { $_.Current.Name -match '(Открыть уведомление|Open notification)$' })
             }
-            if ($expand.Count -eq 1) { InvokeButton $expand[0] }
-            $reply = @(WaitReply)
-        }
-    }
-    if (!$reply.Count) {
-        $card = @(Nodes ([Windows.Automation.ControlType]::Button) | Where-Object {
-            $_.Current.Name.StartsWith("$title.", [StringComparison]::Ordinal) -and
-            $_.Current.Name -match '(Открыть уведомление|Open notification)$'
-        })
-        if ($card.Count -eq 1) {
-            $r = $card[0].Current.BoundingRectangle
-            if (!$r.IsEmpty) {
-                $hover = New-Object Drawing.Point([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
-                [Windows.Forms.Cursor]::Position = $hover
+            if ($expand.Count -eq 1) {
+                InvokeButton $expand[0]
                 $reply = @(WaitReply)
             }
         }
