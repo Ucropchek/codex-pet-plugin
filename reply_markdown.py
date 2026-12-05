@@ -146,11 +146,19 @@ def _insert_code(widget: tk.Text, lang: str, code: str) -> None:
         edge.bind("<Configure>",shape)
         widget.window_create("end",window=edge, stretch=True)
         widget.insert("end","\n")
-    cap(True)
-    header = tk.Frame(widget, bg=PALETTE["code_bg"], height=36, width=max(1, widget.winfo_width()-12))
-    header.pack_propagate(False)
-    tk.Label(header, text="</>   " + (lang.capitalize() or "Код"), fg=PALETTE["fg"], bg=PALETTE["code_bg"],
-             font=("Segoe UI",11,"bold")).pack(side="left", padx=20)
+    header = tk.Canvas(widget, bg=PALETTE["bg"], bd=0, highlightthickness=0,
+                       height=30 + 2 * 16, width=max(1, widget.winfo_width()-12))
+    def paint_header(event):
+        header.delete("surface")
+        color = PALETTE["code_bg"]
+        w, h = event.width, event.height
+        for x in (0, w-24):
+            header.create_oval(x, 0, x+24, 24, fill=color, outline="", tags="surface")
+        header.create_rectangle(12, 0, w-12, h, fill=color, outline="", tags="surface")
+        header.create_rectangle(0, 12, w, h, fill=color, outline="", tags="surface")
+        header.create_text(20, h/2, anchor="w", text="</>   " + (lang.upper() if lang.lower()=="sql" else lang.capitalize() or "Код"),
+                           fill="#aaaaae", font=("Segoe UI", 11, "bold"), tags="surface")
+    header.bind("<Configure>", paint_header)
     def copy_code():
         widget.clipboard_clear()
         widget.clipboard_append(code)
@@ -158,11 +166,12 @@ def _insert_code(widget: tk.Text, lang: str, code: str) -> None:
         if button.reset_timer:
             button.after_cancel(button.reset_timer)
         button.reset_timer = button.after(1000, lambda: button.set_symbol("copy"))
-    button = ActionIcon(header, "copy", copy_code, size=25)
+    button = ActionIcon(header, "copy", copy_code, size=30)
+    button.configure(bg=PALETTE["code_bg"])
     button.reset_timer = None
     button.bind("<Destroy>", lambda _: button.after_cancel(button.reset_timer) if button.reset_timer else None)
-    button.pack(side="right", padx=16)
-    widget.window_create("end", window=header)
+    button.place(relx=1, x=-20, rely=0.5, anchor="e")
+    widget.window_create("end", window=header, align="center")
     widget.insert("end", "\n")
     if lang.casefold() == "mermaid":
         from reply_mermaid import insert_diagram

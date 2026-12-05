@@ -15,11 +15,146 @@ import ctypes
 OPENAI_VOICES = ("alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer")
 
 
+_SQL_WORDS = {
+    "select": "Выбрать", "from": "из таблицы", "where": "при условии",
+    "order by": "Отсортировать по", "desc": "по убыванию", "asc": "по возрастанию",
+    "group by": "Сгруппировать по", "insert into": "Добавить запись в таблицу",
+    "values": "со значениями", "limit": "ограничить количество строк до",
+    "and": "и", "or": "или", "as": "под именем",
+}
+_OPERATORS = {">=": "больше или равно", "<=": "меньше или равно", "==": "равно",
+              "!=": "не равно", "<>": "не равно", ">": "больше", "<": "меньше",
+              "+=": "увеличить на", "->": "стрелка", "=>": "стрелка"}
+_TOKENS = re.compile(r"""('[^']*(?:''[^']*)*'|"[^"]*"|--.*|//.*|\border\s+by\b|\bgroup\s+by\b|\binsert\s+into\b|\w+|>=|<=|==|!=|<>|\+=|->|=>|[<>=])""", re.I)
+
+
+_JAVA_WORDS = {
+    "import": "импортировать", "package": "пакет", "public": "публичный",
+    "private": "закрытый", "protected": "защищённый", "static": "статический",
+    "final": "финальный", "void": "без возвращаемого значения", "class": "класс",
+    "record": "запись", "enum": "перечисление", "interface": "интерфейс",
+    "extends": "расширяет", "implements": "реализует", "super": "супер",
+    "new": "создать", "return": "вернуть", "throw": "выбросить исключение",
+    "throws": "может выбросить", "try": "попытаться", "catch": "перехватить",
+    "finally": "в любом случае", "if": "если", "else": "иначе", "switch": "выбор по",
+    "case": "вариант", "default": "по умолчанию", "while": "пока", "do": "выполнить",
+    "for": "цикл", "break": "выйти из цикла или выбора", "continue": "к следующей итерации",
+    "int": "целое", "String": "строка", "boolean": "логическое значение",
+    "true": "истина", "false": "ложь", "null": "нулевая ссылка",
+    "instanceof": "является экземпляром", "this": "текущий объект",
+}
+_JAVA_SIGNS = {**_OPERATORS, "=": "присвоить", "++": "увеличить на один",
+    "--": "уменьшить на один", "::": "ссылка на метод", "->": "переходит в",
+    "&&": "и", "||": "или", "!": "не", "+": "плюс", "-": "минус",
+    "*": "умножить на", "/": "разделить на", "%": "остаток от деления",
+    "-=": "уменьшить на", "?": "если истина", ":": "иначе", "[]": "массив",
+    "{": "начало блока", "}": "конец блока", "(": "", ")": "", ";": "", ",": ",",
+    ".": "точка", "[": "по индексу", "]": ""}
+_JAVA_TOKENS = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|"""
+                          + "|".join(map(re.escape, sorted(_JAVA_SIGNS, key=len, reverse=True)))
+                          + r"|[^\s]")
+
+def java_for_speech(source):
+    # Mark type arguments separately from comparisons, including nested types.
+    generic = re.compile(r"\b([A-Z]\w*)<([\w\s,.?\uE000\uE001]*?)>")
+    def types(match):
+        return match[1] + "\uE000" + match[2] + "\uE001"
+    lines = []
+    for line in source.splitlines():
+        # Keep literals and comments intact while recognizing type arguments.
+        parts = re.split(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*)""", line)
+        for i in range(0, len(parts), 2):
+            while generic.search(parts[i]):
+                parts[i] = generic.sub(types, parts[i])
+        lines.append("".join(parts))
+    output = []
+    for line in "\n".join(lines).splitlines():
+        tokens = _JAVA_TOKENS.findall(line)
+        words = []
+        for token in tokens:
+            if token.startswith("//"):
+                words.append("Комментарий: " + token[2:].strip())
+            elif token == "\uE000":
+                words.append("с параметром типа")
+            elif token == "\uE001":
+                continue
+            elif token == ":" and "for" in tokens and "?" not in tokens:
+                words.append("из")
+            elif token == "->":
+                words.append("тогда" if "case" in tokens or "default" in tokens else "лямбда возвращает")
+            else:
+                words.append(_JAVA_WORDS.get(token, _JAVA_SIGNS.get(token, token)))
+        output.append(" ".join(filter(None, words)).replace(" ,", ","))
+    return "\n".join(output)
+
+
+def code_for_speech(source, language):
+    if language.casefold() == "java":
+        return java_for_speech(source)
+    sql = language.casefold() in {"sql", "postgresql", "mysql", "sqlite", "tsql"}
+    def describe(match):
+        token = match[0]
+        if token.startswith(("//", "--")):
+            return "Комментарий: " + token[2:].strip()
+        if token.startswith(('"', "'")):
+            return token
+        if token == "=":
+            return " равно " if sql else " присвоить "
+        if token in _OPERATORS:
+            return " " + _OPERATORS[token] + " "
+        if sql:
+            return _SQL_WORDS.get(" ".join(token.lower().split()), token)
+        return token
+    return "\n".join(" ".join(_TOKENS.sub(describe, line).split()).rstrip(";")
+                     for line in source.splitlines())
+
+
 def strip_markdown_for_speech(text: str) -> str:
-    text = re.sub(r"```[\s\(\S\)]*?```", " Блок кода пропущен. ", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"[#*_~>•]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    parts = re.split(r"(?ms)^ {0,3}```([^\n]*)\n(.*?)^ {0,3}```[ \t]*(?:\n|$)", text)
+    spoken = []
+    for index in range(0, len(parts), 3):
+        prose = re.sub(r"`([^`]+)`|[#*_~>•]+", lambda match: match[1] or " ", parts[index])
+        spoken.append(" ".join(prose.split()))
+        if index + 1 == len(parts):
+            break
+        language, source = parts[index + 1:index + 3]
+        if language.strip().casefold() == "mermaid":
+            source = mermaid_for_speech(source)
+        else:
+            source = code_for_speech(source, language.strip())
+        spoken.extend(line + ("" if line.endswith((".", "!", "?", "…")) else ".")
+                      for raw in source.splitlines() if (line := raw.strip()))
+    return "\n".join(filter(None, spoken))
+
+
+def mermaid_for_speech(source: str) -> str:
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    if not lines or not re.match(r"^(flowchart|graph)\b", lines[0], re.I):
+        return source
+    node = re.compile(r'\b([\w-]+)\s*[\[({]+"?([^"\]})]+)"?[\]})]+')
+    names = {match[1]: re.sub(r"<br\s*/?>", " ", match[2], flags=re.I)
+             for match in node.finditer(source)}
+    spoken = ["Блок-схема"]
+    previous_target = None
+    for line in lines[1:]:
+        if line.startswith(("%%", "classDef ", "class ", "style ", "linkStyle ")):
+            continue
+        plain = node.sub(lambda match: match[1], line)
+        steps = re.split(r"\s*(?:-->|==>|-\.->)\s*", plain)
+        if len(steps) > 1:
+            for left, right in zip(steps, steps[1:]):
+                edge = re.match(r"\|([^|]+)\|\s*(.*)", right)
+                target = edge[2] if edge else right
+                origin = re.sub(r"^\|[^|]+\|\s*", "", left)
+                caption = ", " + edge[1].strip('"') if edge else ""
+                if origin != previous_target:
+                    spoken.append(names.get(origin, origin))
+                transition = caption.lstrip(", ") + ". " if caption else ""
+                spoken.append(transition + "Далее: " + names.get(target, target))
+                previous_target = target
+        elif line != plain:
+            spoken.extend(names[match[1]] for match in node.finditer(line))
+    return "\n".join(spoken) if len(spoken) > 1 else source
 
 
 class Speaker:
@@ -166,6 +301,8 @@ while ($path = [Console]::ReadLine()) {
                     if proc.stdout.readline().strip() != "done" and not cancel.is_set():
                         raise OSError("Windows не удалось воспроизвести аудио ChatGPT.")
                     path.unlink(missing_ok=True)
+                    if pending and cancel.wait(0.12):
+                        break
             finally:
                 with self._lock:
                     if self._proc is proc:
@@ -178,6 +315,11 @@ while ($path = [Console]::ReadLine()) {
 
     @staticmethod
     def _pet_chunks(text):
+        for line in text.splitlines():
+            yield from Speaker._line_chunks(line.strip())
+
+    @staticmethod
+    def _line_chunks(text):
         limit = 180
         while text:
             if len(text) <= limit:

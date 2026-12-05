@@ -873,15 +873,24 @@ class PetBubbleApp:
             else:
                 self.scroll_job = self.root.after(16, advance_scroll)
 
-        def wheel(event):
-            if event.delta:
-                distance = -event.delta * 0.8
-                if self.scroll_remaining * distance < 0:
-                    self.scroll_remaining = 0.0
-                self.scroll_remaining = max(-600, min(600, self.scroll_remaining + distance))
-                if self.scroll_job is None:
-                    advance_scroll()
+        def queue_scroll(distance):
+            if self.scroll_remaining * distance < 0:
+                self.scroll_remaining = 0.0
+            self.scroll_remaining = max(-600, min(600, self.scroll_remaining + distance))
+            if distance and self.scroll_job is None:
+                advance_scroll()
             return "break"
+
+        def wheel(event):
+            return queue_scroll(-event.delta * 0.8)
+
+        def scroll_key(event):
+            if self.reply_target is None:
+                return queue_scroll(-48 if event.keysym == "Up" else 48)
+
+        for key in ("<Up>", "<Down>"):
+            self.text.bind(key, scroll_key)
+            self.root.bind(key, scroll_key)
 
         scroll.bind("<MouseWheel>", wheel)
         self.text.bind("<MouseWheel>", wheel)
