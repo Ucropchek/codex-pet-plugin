@@ -89,7 +89,13 @@ def rounded(canvas, x, y, right, bottom, radius, **options):
 
 def load_settings() -> dict:
     try:
-        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            return {}
+        for key in ("sprite_dx", "sprite_dy"):
+            if type(settings.get(key)) is not int:
+                settings.pop(key, None)
+        return settings
     except (OSError, ValueError):
         return {}
 
@@ -128,6 +134,7 @@ class LatestDialogueTracker:
 
     def __init__(self, home: Path, max_history: int = 10):
         self.home = home
+        self.answer_revision = 0
         self.max_history = max_history
         self.current_file: Path | CloudChat | None = None
         self.chat_selected_manually = False
@@ -280,7 +287,8 @@ class LatestDialogueTracker:
                         parsed = extract_assistant_text(json.loads(line))
                     except (ValueError, TypeError, RecursionError):
                         continue
-                    if parsed and (not self.answers or self.answers[-1] != parsed):
+                    if parsed:
+                        self.answer_revision += 1
                         self.answers.append(parsed)
                         if len(self.answers) > self.max_history:
                             self.answers = self.answers[-self.max_history:]
@@ -494,6 +502,10 @@ class PetBubbleApp:
         self.anchor_db = None
         self.saved_anchor = None
         self.next_anchor_read = 0.0
+        self.sprite_measure = None
+        self.sprite_measure_key = None
+        self.sprite_offsets = None
+        self.retry_measure_at = 0.0
         self.pet_width = 112
         self.config_stamp = None
         self.last_positions = {}
@@ -950,6 +962,13 @@ class PetBubbleApp:
             elif len(body) <= 360:
                 self.preferred_size = (640, 256)
         self.height_limit = self.preferred_size[1]
+        chat = self.tracker.current_file
+        self.text.image_thread = chat.thread if isinstance(chat, CloudChat) else None
+        if isinstance(chat, Path) and "sandbox:" in answer:
+            try:
+                self.text.image_thread = session_metadata(chat)["id"]
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         render_markdown(self.text, answer.rstrip())
         self.rendered_answer = render_key
         self._queue_height_fit()
@@ -1003,9 +1022,10 @@ class PetBubbleApp:
             self._queue_height_fit()
 
     def _reply_to_latest_local(self, event):
-        menu = tk.Menu(self.root, tearoff=False)
-        menu.add_command(label="Продолжить последний чат Codex", command=self._select_latest_local_reply)
-        menu.tk_popup(event.x_root, event.y_root)
+        if not hasattr(self, "local_reply_menu"):
+            self.local_reply_menu = tk.Menu(self.root, tearoff=False)
+            self.local_reply_menu.add_command(label="Продолжить последний чат Codex", command=self._select_latest_local_reply)
+        self.local_reply_menu.tk_popup(event.x_root, event.y_root)
 
     def _select_latest_local_reply(self):
         if self.native_job is not None:
@@ -1140,7 +1160,7 @@ class PetBubbleApp:
         except (ValueError, KeyError, TypeError, OSError) as exc:
             self.reply_status.set_text(f"Не удалось открыть чат или отправить сообщение. {exc}")
             return "break"
-        previous_answers = tuple(self.tracker.answers)
+        previous_revision = self.tracker.answer_revision
         self.reply_input.delete(0, "end")
         self.reply_status.set_text("Ожидаю ответ Codex…")
         def finished():
@@ -1161,10 +1181,10 @@ class PetBubbleApp:
                     self.reply_input.insert(0, message + (" " if self.reply_input.get() else ""))
                 else:
                     self.reply_drafts[chat] = (message + " " + self.reply_drafts.get(chat, "")).rstrip()
-            if not status and self.tracker.current_file == chat and tuple(self.tracker.answers) == previous_answers:
-                self.pending_dot_wave = chat, previous_answers, time.monotonic()
-            if isinstance(self.reply_target, Path):
-                failed = status and self.reply_target == chat
+            if not status and self.tracker.current_file == chat and self.tracker.answer_revision == previous_revision:
+                self.pending_dot_wave = chat, previous_revision, time.monotonic()
+            if self.reply_target == chat:
+                failed = bool(status)
                 self.reply_status.set_text((detail or "Не удалось отправить. Черновик сохранён.")
                                             if failed else "Команда выполнена")
                 if not status and self.reply_target == chat:
@@ -1290,6 +1310,45 @@ class PetBubbleApp:
         except (ValueError, KeyError, TypeError, ZeroDivisionError, OSError):
             pass
         return self.saved_anchor
+
+    def _calibrate_anchor(self, saved, now):
+        if saved is None:
+            return None
+        key = (saved[2] - saved[0], saved[3] - saved[1],
+               self.user32.GetDpiForWindow(self.pet_hwnd))
+        if key != self.sprite_measure_key:
+            self.sprite_measure_key = key
+            self.sprite_offsets = None
+            self.retry_measure_at = 0.0
+        if self.sprite_measure:
+            process, start, original, original_key = self.sprite_measure
+            if process.poll() is None and now - start >= 5:
+                process.kill()
+            if process.poll() is not None:
+                output, _ = process.communicate()
+                self.sprite_measure = None
+                if process.returncode == 0 and original == saved and original_key == key:
+                    try:
+                        measured = tuple(map(int, output.split()))
+                    except ValueError:
+                        measured = ()
+                    if len(measured) == 4 and measured[2] > measured[0] and measured[3] > measured[1]:
+                        self.sprite_offsets = tuple(a-b for a,b in zip(measured, saved))
+        if self.sprite_measure is None and now >= self.retry_measure_at:
+            self.retry_measure_at = now + 30
+            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            try:
+                process = subprocess.Popen(
+                    [str(shell), "-NoProfile", "-NonInteractive", "-File",
+                     str(BASE_DIR / "pet_native_reply.ps1"), str(self.pet_hwnd), str(self.pid),
+                     "-MeasureSprite"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                self.sprite_measure = process, now, saved, key
+            except OSError:
+                pass
+        if self.sprite_offsets is not None:
+            return tuple(a+b for a,b in zip(saved, self.sprite_offsets))
+        return saved
 
     def _resolve_pet_box(self, win_rect: wintypes.RECT, work_right: int, work_top: int) -> tuple[int, int, int, int]:
         detected = self.sprite_detector.detect_bounds(self.pet_hwnd, win_rect)
@@ -1496,6 +1555,7 @@ class PetBubbleApp:
     def _tracking_box(self, rect, work_left, work_top, work_right, work_bottom):
         now = time.monotonic()
         saved = self.saved_anchor if self.pet_drag is not None else self._saved_sprite_box(now)
+        saved = self._calibrate_anchor(saved, now) if self.pet_drag is None else None
         current_rect = rect.left, rect.top, rect.right, rect.bottom
         previous = self.previous_overlay_rect
         self.previous_overlay_rect = current_rect
@@ -1545,8 +1605,8 @@ class PetBubbleApp:
     def _animate_dots(self):
         if self.pending_dot_wave is None:
             return False
-        chat, previous_answers, started = self.pending_dot_wave
-        waiting = self.tracker.current_file == chat and tuple(self.tracker.answers) == previous_answers
+        chat, previous_revision, started = self.pending_dot_wave
+        waiting = self.tracker.current_file == chat and self.tracker.answer_revision == previous_revision
         elapsed = time.monotonic() - started
         for index, (cx, item) in enumerate(self.wave_dots):
             phase = (elapsed - index * 0.12) % 1.05
@@ -1598,6 +1658,11 @@ class PetBubbleApp:
         if self.closing:
             return
         self.closing = True
+        if self.sprite_measure:
+            process = self.sprite_measure[0]
+            process.kill()
+            process.communicate()
+            self.sprite_measure = None
         self._cancel_speech_poll()
         self._cancel_native_reply()
         self.speaker.stop()

@@ -38,11 +38,14 @@ static BOOL is_standard_user(void) {
 
 static BOOL resolve_python_path(void) {
     DWORD len = GetPrivateProfileStringW(L"runtime", L"python", L"", g_python, MAX_PATH, g_ini);
-    if (len > 0 && len < MAX_PATH - 1 && GetFileAttributesW(g_python) != INVALID_FILE_ATTRIBUTES) {
-        return TRUE;
-    }
-    DWORD found = SearchPathW(NULL, L"pythonw.exe", NULL, MAX_PATH, g_python, NULL);
-    return found > 0 && found < MAX_PATH;
+    if (!len || len >= MAX_PATH - 1 ||
+        !((g_python[0] >= L'A' && g_python[0] <= L'Z') || (g_python[0] >= L'a' && g_python[0] <= L'z')) ||
+        g_python[1] != L':' || g_python[2] != L'\\' ||
+        _wcsicmp(PathFindFileNameW(g_python), L"pythonw.exe")) return FALSE;
+    wchar_t root[] = {g_python[0], L':', L'\\', 0};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) return FALSE;
+    DWORD attrs = GetFileAttributesW(g_python);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 static BOOL CALLBACK inspect_window(HWND hwnd, LPARAM unused) {

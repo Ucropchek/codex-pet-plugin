@@ -149,7 +149,7 @@ while ($path = [Console]::ReadLine()) {
             with self._lock:
                 if cancel.is_set():
                     return
-                proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-STA",
+                proc = subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-NonInteractive", "-STA",
                                          "-EncodedCommand", base64.b64encode(script.encode("utf-16le")).decode()],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, encoding="utf8",
@@ -266,5 +266,5 @@ while ($path = [Console]::ReadLine()) {
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
             "$s.Speak([Console]::In.ReadToEnd())"
         )
-        self._run_voice_process(["powershell", "-NoProfile", "-NonInteractive",
+        self._run_voice_process([str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-NonInteractive",
                                  "-Command", ps_script], text, cancel)

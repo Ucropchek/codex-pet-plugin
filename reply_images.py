@@ -4,6 +4,8 @@ from io import BytesIO
 from subprocess import SubprocessError
 from threading import Event
 from pathlib import Path
+import ctypes
+import stat
 import struct
 import tkinter as tk
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,12 +25,14 @@ def shutdown():
 IMAGE_MARKUP = r"!\[(?:\\.|[^\]\\])*\]\((?:<[^>]+>|(?:[^()\s]|\([^()]*\))+)\)"
 
 
-def _cached_image(target):
+def _cached_image(target, thread):
     cache = desktop_cache()
     if not cache:
         return None
     sandbox = target.startswith("sandbox:")
     path = unquote(target[8:]) if sandbox else ""
+    if sandbox and not thread:
+        return None
     redirects = []
     images = []
     with _reader(cache / "data_1") as source:
@@ -50,7 +54,9 @@ def _cached_image(target):
                     images.append((born, url, struct.unpack_from("<4i4I", data, pos+40)))
                 elif sandbox and "sandbox_path=" in url:
                     parts = urlsplit(url)
-                    if parts.hostname == "chatgpt.com" and parse_qs(parts.query).get("sandbox_path") == [path]:
+                    query = parse_qs(parts.query)
+                    if (parts.hostname == "chatgpt.com" and query.get("sandbox_path") == [path]
+                            and query.get("conversation_id") == [thread]):
                         redirects.append((born, struct.unpack_from("<4i4I", data, pos+40)))
     if sandbox:
         if not redirects:
@@ -72,14 +78,25 @@ def _cached_image(target):
     return None
 
 
-def _load_frames(target):
+def _local_image(target):
+    path = Path(target)
+    if (not path.is_absolute() or len(path.drive) != 2 or path.drive[1] != ":"
+            or ".." in path.parts or ":" in str(path)[2:]
+            or path.is_reserved() or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3):
+        return None
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+    return path if stat.S_ISREG(info.st_mode) else None
+
+
+def _load_frames(target, thread=None):
     from PIL import Image
     if target.startswith(("sandbox:", "https://")):
-        source = _cached_image(target)
+        source = _cached_image(target, thread)
     else:
-        source = Path(target)
-        if not source.is_absolute() or not source.is_file():
-            source = None
+        source = _local_image(target)
     if source is None:
         raise ValueError("unavailable")
     with Image.open(source) as image:
@@ -114,7 +131,10 @@ def insert_image(widget, markup):
                     fg=widget.cget("fg"), bd=0)
     view.inline_text = label
     widget.window_create("end", window=view)
-    future = _image_worker.submit(_load_frames, target.strip("<>"))
+    owner = widget
+    while owner is not None and not hasattr(owner, "image_thread"):
+        owner = owner.master
+    future = _image_worker.submit(_load_frames, target.strip("<>"), getattr(owner, "image_thread", None))
     frames, delays = [], []
     index = 0
     timer = None

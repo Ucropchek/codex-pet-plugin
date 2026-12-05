@@ -1,4 +1,4 @@
-﻿param([int]$Window, [int]$Owner)
+﻿param([int]$Window, [int]$Owner, [switch]$MeasureSprite)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -14,6 +14,17 @@ public class PetPointer {
 $ae = [Windows.Automation.AutomationElement]
 $root = $ae::FromHandle([IntPtr]$Window)
 if ($root.Current.ProcessId -ne $Owner) { exit 1 }
+if ($MeasureSprite) {
+    $condition = New-Object Windows.Automation.PropertyCondition($ae::ControlTypeProperty, [Windows.Automation.ControlType]::Image)
+    $images = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object {
+        $_.Current.ClassName -like '*avatar-button*' -and !$_.Current.IsOffscreen
+    })
+    if ($images.Count -ne 1) { exit 2 }
+    $r = $images[0].Current.BoundingRectangle
+    if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { exit 2 }
+    Write-Output ("{0} {1} {2} {3}" -f [int]$r.Left,[int]$r.Top,[int]$r.Right,[int]$r.Bottom)
+    exit 0
+}
 $title = $env:PET_BUBBLE_REPLY_TITLE
 if (!$title) { exit 1 }
 function Nodes($type) {
