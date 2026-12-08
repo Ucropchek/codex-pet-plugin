@@ -250,6 +250,14 @@ internal static class Setup {
         } catch { Directory.Delete(dir, true); throw; }
     }
 
+    static void StartWaiter(string waiter) {
+        using (Process.Start(new ProcessStartInfo(waiter) {
+            WorkingDirectory = Path.GetDirectoryName(waiter),
+            UseShellExecute = false,
+            CreateNoWindow = true
+        })) { }
+    }
+
     [STAThread]
     static int Main(string[] args) {
         using (var mutex = new Mutex(false, @"Local\PetBubble.Setup")) {
@@ -268,6 +276,7 @@ internal static class Setup {
                 if (args.Length != 0 && (args.Length != 2 || args[0] != "--update-from"
                     || !String.Equals(args[1], installed, StringComparison.OrdinalIgnoreCase))) return 2;
                 if (args.Length == 0 && installed != null) {
+                    StartWaiter(installed);
                     string marker = Path.Combine(Path.GetDirectoryName(installed), "petbubble.version");
                     Version current = File.Exists(marker) ? Version.Parse(File.ReadAllText(marker)) : new Version(0, 0, 0);
                     Release latest = null;
@@ -316,8 +325,7 @@ internal static class Setup {
                 if (home == null) return 0;
                 string waiter = null;
                 RunWithProgress("Установка PetBubble…", p => waiter = Install(home, startup, p));
-                Process.Start(new ProcessStartInfo(waiter) { WorkingDirectory = Path.GetDirectoryName(waiter),
-                                                           UseShellExecute = false });
+                StartWaiter(waiter);
                 MessageBox.Show("Облачко установлено. При входе в Windows ожидатель запустится автоматически.",
                                 "Облачко питомца", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;

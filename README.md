@@ -26,7 +26,7 @@ PetBubble показывает ответы Codex и ChatGPT в отдельно
 
 ```powershell
 python -m pip install Pillow pywin32
-gcc -O2 -Wall -Wextra -municode waiter.c -o PetWaiter.exe -luser32 -lkernel32 -ladvapi32 -lshlwapi -lshell32
+gcc -O2 -Wall -Wextra -municode -mwindows waiter.c -o PetWaiter.exe -luser32 -lkernel32 -ladvapi32 -lshlwapi -lshell32
 python -B -m unittest discover -v
 python -B packaging/build_setup.py
 ```
