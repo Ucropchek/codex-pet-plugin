@@ -21,7 +21,7 @@ from reply_images import shutdown as shutdown_images
 from reply_markdown import PALETTE, render_markdown, setup_tags
 from tts_engine import OPENAI_VOICES, Speaker
 from action_icon import ActionIcon
-from pet_compose import queue_local, open_cloud_window, native_reply, session_metadata
+from pet_compose import LocalDelivery, open_cloud_window, native_reply, session_metadata
 from bubble_surface import BubbleSurface, PillShadow
 from cloud_chat import CloudChat, CloudReplies, latest_cloud
 
@@ -244,6 +244,7 @@ class LatestDialogueTracker:
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, RecursionError):
                 generation, replies = None, None
             if generation == self.cloud_generation and replies is not None and replies != self.answers:
+                self.answer_revision += 1
                 self.answers = replies
                 changed = True
         if isinstance(self.current_file, CloudChat):
@@ -729,7 +730,7 @@ class PetBubbleApp:
         close.create_line(19, 9, 9, 19, fill="white", width=2)
         self.reply_close = close
         def stop():
-            if self.reply_job and self.reply_job.poll() is None:
+            if self.reply_job:
                 self.reply_job.terminate()
         stop_button = circle(reply_header, 48, "#303030", stop)
         stop_button.create_rectangle(16, 16, 32, 32, fill="#aaaaaa", outline="")
@@ -1163,45 +1164,62 @@ class PetBubbleApp:
                 self.toggle_bubble()
                 return "break"
             message = self.reply_input.get()
-            if not message.strip() or self.reply_job is not None:
+            if not message.strip():
                 return "break"
-            self.reply_job, errors = queue_local(chat, message, self.pid)
+            if self.reply_job is not None:
+                self.reply_status.set_text("Дождитесь окончания предыдущего ответа.")
+                return "break"
+            job = self.reply_job = LocalDelivery(chat, message, self.pid)
         except (ValueError, KeyError, TypeError, OSError) as exc:
-            self.reply_status.set_text(f"Не удалось открыть чат или отправить сообщение. {exc}")
+            self.reply_status.set_text(f"Не удалось отправить. {exc}")
             return "break"
         previous_revision = self.tracker.answer_revision
         self.reply_input.delete(0, "end")
-        self.reply_status.set_text("Ожидаю ответ Codex…")
+        self.reply_status.set_text("Отправляю в Codex…")
+        accepted = False
+
         def finished():
-            status = self.reply_job.poll()
-            if status is None:
-                self.root.after(500, finished)
+            nonlocal accepted
+            if self.closing or self.reply_job is not job:
                 return
-            self.reply_job = None
-            detail = ""
-            with errors:
-                if status:
-                    length = errors.seek(0, os.SEEK_END)
-                    errors.seek(max(0, length - 8192))
-                    lines = errors.read().decode("utf-8", "replace").splitlines()
-                    detail = next((line.strip()[:220] for line in reversed(lines) if line.strip()), "")
-            if status:
-                if self.reply_target == chat:
-                    self.reply_input.insert(0, message + (" " if self.reply_input.get() else ""))
-                else:
-                    self.reply_drafts[chat] = (message + " " + self.reply_drafts.get(chat, "")).rstrip()
-            if not status and self.tracker.current_file == chat and self.tracker.answer_revision == previous_revision:
-                self.pending_dot_wave = chat, previous_revision, time.monotonic()
-            if self.reply_target == chat:
-                failed = bool(status)
-                self.reply_status.set_text((detail or "Не удалось отправить. Черновик сохранён.")
-                                            if failed else "Команда выполнена")
-                if not status and self.reply_target == chat:
-                    if self.reply_input.get():
-                        self.reply_status.set_text("Сообщение в очереди выбранного чата")
+            while True:
+                try:
+                    state, detail = job.events.get_nowait()
+                except Empty:
+                    self.root.after(150, finished)
+                    return
+                if state == "done":
+                    self.reply_job = None
+                    if job.queued and not accepted and self.reply_target == chat:
+                        self.reply_status.set_text("В очереди. Откройте чат в Codex. Не отправляйте повторно.")
+                    return
+                if state == "failed":
+                    if self.reply_target == chat:
+                        self.reply_input.insert(0, message + (" " if self.reply_input.get() else ""))
+                        self.reply_status.set_text(detail or "Ошибка отправки. Черновик сохранён.")
                     else:
-                        self._close_reply()
-        self.root.after(500, finished)
+                        self.reply_drafts[chat] = (message + " " + self.reply_drafts.get(chat, "")).rstrip()
+                elif state == "busy" and self.reply_target == chat:
+                    self.reply_status.set_text(detail)
+                elif state == "accepted":
+                    accepted = True
+                    if self.tracker.current_file == chat and self.tracker.answer_revision == previous_revision:
+                        self.pending_dot_wave = chat, previous_revision, time.monotonic()
+                    if self.reply_target == chat:
+                        if self.reply_input.get():
+                            self.reply_status.set_text("Ожидаю ответ Codex…")
+                        else:
+                            self._close_reply()
+                elif state == "interrupted" and self.tracker.current_file == chat:
+                    if self.reply_target is None and self.bubble_open:
+                        self._show_reply_fallback(chat)
+                    if self.reply_target == chat:
+                        self.reply_status.set_text(detail)
+                    self.pending_dot_wave = None
+                    for cx, item in self.wave_dots:
+                        self.dots_canvas.coords(item, cx-3, 21, cx+3, 27)
+
+        self.root.after(150, finished)
         return "break"
 
     def copy_answer(self) -> None:
@@ -1343,7 +1361,7 @@ class PetBubbleApp:
                         measured = ()
                     if len(measured) == 4 and measured[2] > measured[0] and measured[3] > measured[1]:
                         self.sprite_offsets = tuple(a-b for a,b in zip(measured, saved))
-        if self.sprite_measure is None and now >= self.retry_measure_at:
+        if self.sprite_offsets is None and self.sprite_measure is None and now >= self.retry_measure_at:
             self.retry_measure_at = now + 30
             shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             try:
@@ -1617,6 +1635,7 @@ class PetBubbleApp:
         chat, previous_revision, started = self.pending_dot_wave
         waiting = self.tracker.current_file == chat and self.tracker.answer_revision == previous_revision
         elapsed = time.monotonic() - started
+        waiting = waiting and elapsed < 1800
         for index, (cx, item) in enumerate(self.wave_dots):
             phase = (elapsed - index * 0.12) % 1.05
             rise = 6 * math.sin(math.pi * phase / 0.55) ** 2 if waiting and phase < 0.55 else 0
@@ -1655,10 +1674,12 @@ class PetBubbleApp:
                 self.view_index = -1
                 if self.bubble_open:
                     self._refresh_text()
-            if self.tracker.latest_file and self.tracker.latest_file != self.tracker.current_file:
-                self.switch_btn.pack(side="right", padx=5)
-            else:
-                self.switch_btn.pack_forget()
+            show_switch = bool(self.tracker.latest_file and self.tracker.latest_file != self.tracker.current_file)
+            if show_switch != bool(self.switch_btn.winfo_manager()):
+                if show_switch:
+                    self.switch_btn.pack(side="right", padx=5)
+                else:
+                    self.switch_btn.pack_forget()
         finally:
             if not self.closing:
                 self.root.after(700, self._tick_poll_answers)
@@ -1667,6 +1688,8 @@ class PetBubbleApp:
         if self.closing:
             return
         self.closing = True
+        if self.reply_job and not self.reply_job.started:
+            self.reply_job.terminate()
         if self.sprite_measure:
             process = self.sprite_measure[0]
             process.kill()

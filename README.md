@@ -28,7 +28,7 @@ PetBubble показывает ответы Codex и ChatGPT в отдельно
 python -m pip install Pillow pywin32
 gcc -O2 -Wall -Wextra -municode -mwindows waiter.c -o PetWaiter.exe -luser32 -lkernel32 -ladvapi32 -lshlwapi -lshell32
 python -B -m unittest discover -v
-python -B packaging/build_setup.py
+python -B packaging/build_setup.py --version 1.0.3
 ```
 
 Сборка создаёт `Setup.exe` в корне проекта. Скрипту нужны `mermaid_vendor/mermaid.min.js` и сопутствующая лицензия. Установщик включает снимок исходников на момент сборки. Изменения в Python-файлах попадут в установщик после пересборки.
