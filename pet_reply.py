@@ -92,9 +92,9 @@ def load_settings() -> dict:
         settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
         if not isinstance(settings, dict):
             return {}
-        for key in ("sprite_dx", "sprite_dy"):
-            if type(settings.get(key)) is not int:
-                settings.pop(key, None)
+        # Retire legacy position settings without disturbing voice preferences.
+        settings.pop("sprite_dx", None)
+        settings.pop("sprite_dy", None)
         return settings
     except (OSError, ValueError):
         return {}
@@ -512,11 +512,6 @@ class PetBubbleApp:
         self.last_positions = {}
         self.next_stack_check = 0.0
 
-        # Ручной сдвиг относительно найденного питомца (или фолбэк-позиции)
-        self.manual_dx = int(self.settings.get("sprite_dx", 0))
-        self.manual_dy = int(self.settings.get("sprite_dy", 0))
-        self._drag_origin: tuple[int, int, int, int] | None = None
-        self._dragged = False
         self.controls_hovered = False
         self.controls_left_at = None
         self.next_toolbar_probe = 0.0
@@ -592,43 +587,11 @@ class PetBubbleApp:
             for cx in (22, 34, 46)
         ]
 
-        pill.bind("<ButtonPress-1>", self._on_dots_press)
-        pill.bind("<B1-Motion>", self._on_dots_drag)
         pill.bind("<ButtonRelease-1>", self._on_dots_release)
-        pill.bind("<Button-3>", self._reset_manual_offset)
 
-    def _on_dots_press(self, event) -> None:
-        self._drag_origin = (event.x_root, event.y_root, self.manual_dx, self.manual_dy)
-        self._dragged = False
-
-    def _on_dots_drag(self, event) -> None:
-        if not self._drag_origin:
-            return
-        ox, oy, start_dx, start_dy = self._drag_origin
-        if abs(event.x_root - ox) > 4 or abs(event.y_root - oy) > 4:
-            self._dragged = True
-            self.manual_dx = start_dx + (event.x_root - ox)
-            self.manual_dy = start_dy + (event.y_root - oy)
-            self._position_windows()
-
-    def _on_dots_release(self, _event) -> None:
-        was_dragged = self._dragged
-        self._drag_origin = None
-        self._dragged = False
-        if was_dragged:
-            self.settings["sprite_dx"] = self.manual_dx
-            self.settings["sprite_dy"] = self.manual_dy
-            save_settings_atomic(self.settings)
-        else:
+    def _on_dots_release(self, event) -> None:
+        if 0 <= event.x < self.pill_w and 0 <= event.y < self.pill_h:
             self.toggle_bubble()
-
-    def _reset_manual_offset(self, _event) -> None:
-        self.manual_dx = 0
-        self.manual_dy = 0
-        self.settings["sprite_dx"] = 0
-        self.settings["sprite_dy"] = 0
-        save_settings_atomic(self.settings)
-        self._position_windows()
 
     def _build_bubble_ui(self) -> None:
         self.width, self.height = 600, 424
@@ -1361,7 +1324,9 @@ class PetBubbleApp:
                         measured = ()
                     if len(measured) == 4 and measured[2] > measured[0] and measured[3] > measured[1]:
                         self.sprite_offsets = tuple(a-b for a,b in zip(measured, saved))
-        if self.sprite_offsets is None and self.sprite_measure is None and now >= self.retry_measure_at:
+                        # Correct accumulated overlay drift even if the saved bounds did not change.
+                        self.applied_saved_box = None
+        if self.sprite_measure is None and now >= self.retry_measure_at:
             self.retry_measure_at = now + 30
             shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             try:
@@ -1456,9 +1421,9 @@ class PetBubbleApp:
         self.height = min(height, max(1, wb-wt-12))
         pl, pt, pr, pb = self._tracking_box(rect, wl, wt, wr, wb)
 
-        cx = (pl + pr) // 2 + self.manual_dx
-        feet_y = pb + 6 + self.manual_dy
-        head_y = pt + self.manual_dy
+        cx = (pl + pr) // 2
+        feet_y = pb + 6
+        head_y = pt
 
         dots_x = max(wl + 4, min(cx - self.pill_w//2, wr-self.pill_w-4))
         dots_y = max(wt + 4, min(feet_y, wb-self.pill_h-4))
@@ -1486,7 +1451,7 @@ class PetBubbleApp:
 
         point = wintypes.POINT()
         has_pointer = self.user32.GetCursorPos(ctypes.byref(point))
-        if self._drag_origin is None and has_pointer:
+        if has_pointer:
             on_pet = pl <= point.x < pr and pt <= point.y < pb
             # Keep the button still while the pointer crosses the toolbar or rests on it.
             in_path = (min(pl, dots_x, lowered_x)-4 <= point.x < max(pr, dots_x+self.pill_w, lowered_x+self.pill_w)+4
@@ -1604,7 +1569,7 @@ class PetBubbleApp:
         if down:
             point = wintypes.POINT()
             if self.user32.GetCursorPos(ctypes.byref(point)):
-                if (down and not self.mouse_down and self._drag_origin is None
+                if (not self.mouse_down
                         and box[0] <= point.x <= box[2] and box[1] <= point.y <= box[3]
                         and self.root.winfo_containing(point.x, point.y) is None):
                     self.pet_drag = point.x, point.y, box
@@ -1618,6 +1583,12 @@ class PetBubbleApp:
         if not down:
             if self.pet_drag is not None:
                 self.next_anchor_read = now + 0.5
+                # Discard measurements taken before/during the drag. Keep the last
+                # good offset until the desktop has persisted its new coordinates.
+                if self.sprite_measure:
+                    process, start, _, key = self.sprite_measure
+                    self.sprite_measure = process, start, None, key
+                self.retry_measure_at = now + 0.75
             self.pet_drag = None
         self.mouse_down = down
         if not saved and self.pet_drag is None and now-self.last_probe >= 0.5:

@@ -84,16 +84,49 @@ class DeliveryTests(unittest.TestCase):
         app._close_reply.assert_called_once()
         self.assertEqual(app.pending_dot_wave[:2], (Path("selected"), 1))
 
-    def test_calibrated_sprite_does_not_spawn_powershell(self):
+    def test_sprite_rechecks_after_interval_without_per_frame_launches(self):
         app = PetBubbleApp.__new__(PetBubbleApp)
         app.user32 = Mock()
         app.user32.GetDpiForWindow.return_value = 96
-        app.pet_hwnd = 1
+        app.pid = app.pet_hwnd = 1
         app.sprite_measure_key = (100, 100, 96)
         app.sprite_offsets = (1, 2, 1, 2)
         app.sprite_measure = None
-        app.retry_measure_at = 0
+        app.retry_measure_at = 30
         with patch("pet_reply.subprocess.Popen") as launch:
             for i in range(1000):
-                self.assertEqual(app._calibrate_anchor((10, 10, 110, 110), i), (11, 12, 111, 112))
+                self.assertEqual(app._calibrate_anchor((10, 10, 110, 110), i / 100), (11, 12, 111, 112))
             launch.assert_not_called()
+            saved = (10, 10, 110, 110)
+            app._calibrate_anchor(saved, 30)
+            launch.assert_called_once()
+            proc = launch.return_value
+            proc.poll.return_value = proc.returncode = 0
+            proc.communicate.return_value = (b"11 12 111 112", None)
+            app.applied_saved_box = (11, 12, 111, 112)
+            self.assertEqual(app._calibrate_anchor(saved, 31), (11, 12, 111, 112))
+            self.assertIsNone(app.applied_saved_box)
+            launch.assert_called_once()
+
+    def test_drag_discards_stale_measurement(self):
+        app = PetBubbleApp.__new__(PetBubbleApp)
+        app.user32 = Mock()
+        app.user32.GetAsyncKeyState.return_value = 0
+        app.user32.GetDpiForWindow.return_value = 96
+        app.pid = app.pet_hwnd = 1
+        app.saved_anchor = (0, 0, 100, 100)
+        app.reading_anchor = (200, 200, 300, 300)
+        app.previous_overlay_rect = app.reading_anchor
+        app.pet_drag = (10, 10, app.saved_anchor)
+        app.sprite_measure_key = (100, 100, 96)
+        app.sprite_offsets = (0, 0, 0, 0)
+        app.last_probe = 10
+        proc = Mock(returncode=0)
+        proc.poll.return_value = 0
+        proc.communicate.return_value = (b"150 150 250 250", None)
+        app.sprite_measure = proc, 9, app.saved_anchor, app.sprite_measure_key
+        rect = Mock(left=200, top=200, right=300, bottom=300)
+        with patch("pet_reply.time.monotonic", return_value=10):
+            self.assertEqual(app._tracking_box(rect, 0, 0, 800, 600), (200, 200, 300, 300))
+        self.assertEqual(app._calibrate_anchor(app.saved_anchor, 10.1), app.saved_anchor)
+        self.assertEqual(app.retry_measure_at, 10.75)
